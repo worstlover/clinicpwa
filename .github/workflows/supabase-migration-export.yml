@@ -23,11 +23,9 @@ jobs:
           set -euo pipefail
           supabase --version
           docker info >/dev/null
-          command -v gpg
-          if ! command -v psql >/dev/null; then
-            sudo apt-get update
-            sudo apt-get install -y postgresql-client
-          fi
+          sudo apt-get update
+          sudo apt-get install -y age postgresql-client
+          age --version
 
       - name: Export migration files and encrypt
         env:
@@ -37,23 +35,20 @@ jobs:
           PGPASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
           PGPORT: '5432'
           PGSSLMODE: require
-          MIGRATION_BACKUP_PASSPHRASE: ${{ secrets.MIGRATION_BACKUP_PASSPHRASE }}
+          MIGRATION_AGE_RECIPIENT: age1n4a3g84cxmfcnre7fqxrzuhcpnrzc6mjncf7ausszw8pda7udvksl6ukh6
         shell: bash
         run: |
           set -euo pipefail
           umask 077
-          for key in PGHOST PGUSER PGDATABASE PGPASSWORD MIGRATION_BACKUP_PASSPHRASE; do
+          for key in PGHOST PGUSER PGDATABASE PGPASSWORD; do
             [[ -n "${!key}" ]] || { echo "::error::Missing secret: $key"; exit 1; }
           done
-          [[ ${#MIGRATION_BACKUP_PASSPHRASE} -ge 24 && "$MIGRATION_BACKUP_PASSPHRASE" != *$'\n'* && "$MIGRATION_BACKUP_PASSPHRASE" != *$'\r'* ]] || {
-            echo "::error::Use a randomly generated single-line migration passphrase of at least 24 characters."
-            exit 1
-          }
+          # Confirm the public age recipient is valid before touching the database.
+          printf test | age -r "$MIGRATION_AGE_RECIPIENT" >/dev/null
 
           WORK=$(mktemp -d "${RUNNER_TEMP}/clinic-migrate.XXXXXXXX")
           trap 'rm -rf -- "$WORK"' EXIT
-          mkdir -m 700 "$WORK/export" "$WORK/gnupg"
-          export GNUPGHOME="$WORK/gnupg"
+          mkdir -m 700 "$WORK/export"
           OUT="$WORK/export"
 
           DB_URL=$(python3 - <<'PY'
@@ -104,7 +99,7 @@ jobs:
           cat > "$OUT/README.txt" <<'TXT'
           This is a preliminary migration export unless ALL source writers were stopped before it started.
           The separate exports are not a coordinated transaction across files.
-          Keep the encrypted archive and passphrase in separate protected locations.
+          Keep the encrypted archive separate from the private age identity. The private identity stays on the destination server.
           See the official self-hosted restore guide before running any SQL on the destination:
           https://supabase.com/docs/guides/self-hosting/restore-from-platform
           Do not execute auth_storage.sql wholesale. Extract and review only custom policies/triggers.
@@ -116,16 +111,13 @@ jobs:
           TXT
           (cd "$OUT" && sha256sum roles.sql schema.sql data.sql auth_storage.sql extensions.txt source-privileges.txt storage-inventory.txt README.txt > SHA256SUMS)
           mkdir -p "$GITHUB_WORKSPACE/encrypted-migration"
-          ARCHIVE="$GITHUB_WORKSPACE/encrypted-migration/clinic-migration-${GITHUB_RUN_ID}.tar.gz.gpg"
-          # Stream compressed plaintext directly into GPG; only encrypted output is retained.
-          tar -C "$OUT" -czf - . | gpg --batch --yes --no-symkey-cache \
-            --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 \
-            --compress-algo none --output "$ARCHIVE" 3<<< "$MIGRATION_BACKUP_PASSPHRASE"
-          # Confirm that the archive can be decrypted by the supplied passphrase and read.
-          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 \
-            --decrypt "$ARCHIVE" 3<<< "$MIGRATION_BACKUP_PASSPHRASE" | tar -tzf - >/dev/null
+          ARCHIVE="$GITHUB_WORKSPACE/encrypted-migration/clinic-migration-${GITHUB_RUN_ID}.tar.gz.age"
+          # Encrypt to the verified public recipient; the private key never leaves the VPS.
+          (cd "$OUT" && sha256sum -c SHA256SUMS >/dev/null)
+          tar -C "$OUT" -czf - . | age -r "$MIGRATION_AGE_RECIPIENT" -o "$ARCHIVE"
+          test -s "$ARCHIVE"
           (cd "$(dirname "$ARCHIVE")" && sha256sum "$(basename "$ARCHIVE")" > SHA256SUMS)
-          echo 'Encrypted migration archive verified. No plaintext will be uploaded.'
+          echo 'Encrypted migration archive created. Decryption and plaintext checksums must be verified on the destination server. No plaintext will be uploaded.'
       
       - name: Upload encrypted migration export only
         uses: actions/upload-artifact@v4
