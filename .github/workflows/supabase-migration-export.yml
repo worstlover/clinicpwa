@@ -1,0 +1,136 @@
+name: Supabase Migration Export (encrypted)
+
+# A separate, manually triggered export. Existing daily backups are not changed.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Install Supabase CLI
+        uses: supabase/setup-cli@v3
+        with:
+          version: latest
+
+      - name: Verify required tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          supabase --version
+          docker info >/dev/null
+          command -v gpg
+          if ! command -v psql >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y postgresql-client
+          fi
+
+      - name: Export migration files and encrypt
+        env:
+          PGHOST: ${{ secrets.SUPABASE_DB_HOST }}
+          PGUSER: ${{ secrets.SUPABASE_DB_USER }}
+          PGDATABASE: ${{ secrets.SUPABASE_DB_NAME }}
+          PGPASSWORD: ${{ secrets.SUPABASE_DB_PASSWORD }}
+          PGPORT: '5432'
+          PGSSLMODE: require
+          MIGRATION_BACKUP_PASSPHRASE: ${{ secrets.MIGRATION_BACKUP_PASSPHRASE }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          for key in PGHOST PGUSER PGDATABASE PGPASSWORD MIGRATION_BACKUP_PASSPHRASE; do
+            [[ -n "${!key}" ]] || { echo "::error::Missing secret: $key"; exit 1; }
+          done
+          [[ ${#MIGRATION_BACKUP_PASSPHRASE} -ge 24 && "$MIGRATION_BACKUP_PASSPHRASE" != *$'\n'* && "$MIGRATION_BACKUP_PASSPHRASE" != *$'\r'* ]] || {
+            echo "::error::Use a randomly generated single-line migration passphrase of at least 24 characters."
+            exit 1
+          }
+
+          WORK=$(mktemp -d "${RUNNER_TEMP}/clinic-migrate.XXXXXXXX")
+          trap 'rm -rf -- "$WORK"' EXIT
+          mkdir -m 700 "$WORK/export" "$WORK/gnupg"
+          export GNUPGHOME="$WORK/gnupg"
+          OUT="$WORK/export"
+
+          DB_URL=$(python3 - <<'PY'
+          import os
+          from urllib.parse import quote
+          host = os.environ['PGHOST']
+          if ':' in host and not host.startswith('['):
+              host = '[' + host + ']'
+          user = quote(os.environ['PGUSER'], safe='')
+          password = quote(os.environ['PGPASSWORD'], safe='')
+          database = quote(os.environ['PGDATABASE'], safe='')
+          print(f'postgresql://{user}:{password}@{host}:{os.environ["PGPORT"]}/{database}?sslmode=require')
+          PY
+          )
+          echo "::add-mask::$DB_URL"
+
+          HELP=$(supabase db dump --help)
+          if grep -Eq -- '(^|[[:space:]])--remote([[:space:]=,]|$)' <<< "$HELP"; then
+            SOURCE="--remote"
+          elif grep -Eq -- '(^|[[:space:]])--db-url([[:space:]=,]|$)' <<< "$HELP"; then
+            SOURCE="--db-url"
+          else
+            echo "::error::Unsupported Supabase CLI dump interface."
+            exit 1
+          fi
+
+          echo 'Exporting roles...'
+          supabase db dump "$SOURCE=$DB_URL" -f "$OUT/roles.sql" --role-only
+          echo 'Exporting application schema...'
+          supabase db dump "$SOURCE=$DB_URL" -f "$OUT/schema.sql"
+          echo 'Exporting data...'
+          supabase db dump "$SOURCE=$DB_URL" -f "$OUT/data.sql" --use-copy --data-only \
+            -x storage.buckets_vectors -x storage.vector_indexes -x storage.buckets_analytics
+          echo 'Exporting Auth/Storage definitions for manual policy and trigger review...'
+          supabase db dump "$SOURCE=$DB_URL" -f "$OUT/auth_storage.sql" --schema auth,storage
+          unset DB_URL
+
+          psql -X --no-password -v ON_ERROR_STOP=1 -c \
+            'SELECT extname,extversion FROM pg_extension ORDER BY extname;' > "$OUT/extensions.txt"
+          psql -X --no-password -v ON_ERROR_STOP=1 \
+            -c '\ddp public' -c '\dp public.*' -c '\dp auth.*' -c '\dp storage.*' > "$OUT/source-privileges.txt"
+          psql -X --no-password -v ON_ERROR_STOP=1 -c \
+            'SELECT bucket_id,count(*) AS object_count FROM storage.objects GROUP BY bucket_id ORDER BY bucket_id;' > "$OUT/storage-inventory.txt"
+
+          for name in roles.sql schema.sql data.sql auth_storage.sql; do
+            test -s "$OUT/$name" || { echo "::error::Missing export: $name"; exit 1; }
+          done
+          cat > "$OUT/README.txt" <<'TXT'
+          This is a preliminary migration export unless ALL source writers were stopped before it started.
+          The separate exports are not a coordinated transaction across files.
+          Keep the encrypted archive and passphrase in separate protected locations.
+          See the official self-hosted restore guide before running any SQL on the destination:
+          https://supabase.com/docs/guides/self-hosting/restore-from-platform
+          Do not execute auth_storage.sql wholesale. Extract and review only custom policies/triggers.
+          Secret auth/session material is present in data.sql. Do not share decrypted files.
+          This export does not include actual Storage file bytes, Edge Functions code, their env secrets,
+          Vault secrets, external Auth provider configuration, or SMTP settings. Inventory is metadata only.
+          Restore to a fresh, isolated self-hosted project and compare RLS, role privileges and data first.
+          Take another final export after freezing the old writers before switching live traffic.
+          TXT
+          (cd "$OUT" && sha256sum roles.sql schema.sql data.sql auth_storage.sql extensions.txt source-privileges.txt storage-inventory.txt README.txt > SHA256SUMS)
+          mkdir -p "$GITHUB_WORKSPACE/encrypted-migration"
+          ARCHIVE="$GITHUB_WORKSPACE/encrypted-migration/clinic-migration-${GITHUB_RUN_ID}.tar.gz.gpg"
+          # Stream compressed plaintext directly into GPG; only encrypted output is retained.
+          tar -C "$OUT" -czf - . | gpg --batch --yes --no-symkey-cache \
+            --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 \
+            --compress-algo none --output "$ARCHIVE" 3<<< "$MIGRATION_BACKUP_PASSPHRASE"
+          # Confirm that the archive can be decrypted by the supplied passphrase and read.
+          gpg --batch --yes --no-symkey-cache --pinentry-mode loopback --passphrase-fd 3 \
+            --decrypt "$ARCHIVE" 3<<< "$MIGRATION_BACKUP_PASSPHRASE" | tar -tzf - >/dev/null
+          (cd "$(dirname "$ARCHIVE")" && sha256sum "$(basename "$ARCHIVE")" > SHA256SUMS)
+          echo 'Encrypted migration archive verified. No plaintext will be uploaded.'
+      
+      - name: Upload encrypted migration export only
+        uses: actions/upload-artifact@v4
+        with:
+          name: encrypted-supabase-migration-${{ github.run_id }}
+          path: encrypted-migration/
+          if-no-files-found: error
+          retention-days: 7
